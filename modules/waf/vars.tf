@@ -27,10 +27,27 @@ variable "ratelimit_rules" {
     name              = string
     limit             = number
     priority          = number
-    exclude_ip_ranges = list(string)
+    exclude_ip_ranges = optional(list(string))
     block             = bool
+    # 60, 120, 300 or 600 seconds
+    evaluation_window_sec = optional(number, 300)
+    # Aggregate on a client IP header instead of the source IP, e.g. behind a proxy or an API
+    # Gateway VPC link. fallback_behavior is MATCH or NO_MATCH.
+    forwarded_ip_config = optional(object({
+      header_name       = string
+      fallback_behavior = string
+    }))
+    # Only count requests whose URI path matches this regex (e.g. "^/api/v1/login$")
+    uri_path_regex = optional(string)
+    # Only count requests with this HTTP method (e.g. "GET")
+    http_method = optional(string)
   }))
   default = []
+
+  validation {
+    condition     = alltrue([for r in var.ratelimit_rules : contains([60, 120, 300, 600], r.evaluation_window_sec)])
+    error_message = "evaluation_window_sec must be 60, 120, 300 or 600"
+  }
 }
 variable "managed_rules" {
   description = "managed rules"
