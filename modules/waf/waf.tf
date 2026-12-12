@@ -26,17 +26,112 @@ resource "aws_wafv2_web_acl" "this" {
       }
       statement {
         rate_based_statement {
-          limit              = rule.value.limit
-          aggregate_key_type = "IP"
+          limit                 = rule.value.limit
+          evaluation_window_sec = rule.value.evaluation_window_sec
+          aggregate_key_type    = rule.value.forwarded_ip_config != null ? "FORWARDED_IP" : "IP"
 
+          dynamic "forwarded_ip_config" {
+            for_each = rule.value.forwarded_ip_config != null ? [rule.value.forwarded_ip_config] : []
+            content {
+              header_name       = forwarded_ip_config.value.header_name
+              fallback_behavior = forwarded_ip_config.value.fallback_behavior
+            }
+          }
+
+          # A single condition is the scope-down statement itself, so a rule that only sets
+          # exclude_ip_ranges renders as before. Two or more are wrapped in an and_statement.
           dynamic "scope_down_statement" {
-            for_each = lookup(rule.value, "exclude_ip_ranges", null) != null ? [1] : []
+            for_each = length(local.ratelimit_scope_down[rule.value.name]) == 1 ? local.ratelimit_scope_down[rule.value.name] : []
+            iterator = cond
 
             content {
-              not_statement {
-                statement {
-                  ip_set_reference_statement {
-                    arn = aws_wafv2_ip_set.ratelimit_ipset[rule.value.name].arn
+              dynamic "not_statement" {
+                for_each = cond.value.type == "not_ipset" ? [1] : []
+                content {
+                  statement {
+                    ip_set_reference_statement {
+                      arn = aws_wafv2_ip_set.ratelimit_ipset[rule.value.name].arn
+                    }
+                  }
+                }
+              }
+              dynamic "regex_match_statement" {
+                for_each = cond.value.type == "uri_path_regex" ? [cond.value.value] : []
+                content {
+                  regex_string = regex_match_statement.value
+                  field_to_match {
+                    uri_path {}
+                  }
+                  text_transformation {
+                    priority = 0
+                    type     = "NORMALIZE_PATH"
+                  }
+                }
+              }
+              dynamic "byte_match_statement" {
+                for_each = cond.value.type == "http_method" ? [cond.value.value] : []
+                content {
+                  search_string         = byte_match_statement.value
+                  positional_constraint = "EXACTLY"
+                  field_to_match {
+                    method {}
+                  }
+                  text_transformation {
+                    priority = 0
+                    type     = "NONE"
+                  }
+                }
+              }
+            }
+          }
+
+          dynamic "scope_down_statement" {
+            for_each = length(local.ratelimit_scope_down[rule.value.name]) > 1 ? [1] : []
+
+            content {
+              and_statement {
+                dynamic "statement" {
+                  for_each = local.ratelimit_scope_down[rule.value.name]
+                  iterator = cond
+
+                  content {
+                    dynamic "not_statement" {
+                      for_each = cond.value.type == "not_ipset" ? [1] : []
+                      content {
+                        statement {
+                          ip_set_reference_statement {
+                            arn = aws_wafv2_ip_set.ratelimit_ipset[rule.value.name].arn
+                          }
+                        }
+                      }
+                    }
+                    dynamic "regex_match_statement" {
+                      for_each = cond.value.type == "uri_path_regex" ? [cond.value.value] : []
+                      content {
+                        regex_string = regex_match_statement.value
+                        field_to_match {
+                          uri_path {}
+                        }
+                        text_transformation {
+                          priority = 0
+                          type     = "NORMALIZE_PATH"
+                        }
+                      }
+                    }
+                    dynamic "byte_match_statement" {
+                      for_each = cond.value.type == "http_method" ? [cond.value.value] : []
+                      content {
+                        search_string         = byte_match_statement.value
+                        positional_constraint = "EXACTLY"
+                        field_to_match {
+                          method {}
+                        }
+                        text_transformation {
+                          priority = 0
+                          type     = "NONE"
+                        }
+                      }
+                    }
                   }
                 }
               }
@@ -446,4 +541,15 @@ resource "aws_wafv2_ip_set" "managed_rule_ipset" {
   scope              = var.scope
   ip_address_version = "IPV4"
   addresses          = each.value.exclude_ip_ranges
+}
+locals {
+  # Scope-down conditions per rate limit rule. Every element has the same object type so the
+  # list stays a list; value is unused for not_ipset.
+  ratelimit_scope_down = {
+    for r in var.ratelimit_rules : r.name => concat(
+      r.exclude_ip_ranges != null ? [{ type = "not_ipset", value = "" }] : [],
+      r.uri_path_regex != null ? [{ type = "uri_path_regex", value = r.uri_path_regex }] : [],
+      r.http_method != null ? [{ type = "http_method", value = upper(r.http_method) }] : [],
+    )
+  }
 }
